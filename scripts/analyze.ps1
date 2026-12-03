@@ -1,6 +1,5 @@
 $projectRoot = Split-Path -Parent $PSScriptRoot
-$logFile = Join-Path $projectRoot "input\security.log"
-
+$logFile = Join-Path $projectRoot "input\advanced_security.log"
 if (-not (Test-Path $logFile)) {
     Write-Host "ERROR: security.log was not found." -ForegroundColor Red
     exit 1
@@ -107,7 +106,35 @@ $report = foreach ($item in $grouped) {
     }
 }
 
-$report | Export-Csv -Path $reportFile -NoTypeInformation
+$report | Export-Csv -Path $reportFile 
 
 Write-Log "INFO" "Security report created: $reportFile"
 Write-Log "INFO" "Analysis completed"
+Write-Host ""
+Write-Host "=== Invalid IP Addresses ===" -ForegroundColor Cyan
+
+$invalidIPs = $lines | Where-Object {
+    if ($_ -match 'ip=(\S+)') {
+        $ip = $matches[1]
+        $parsedIP = $null
+        -not [System.Net.IPAddress]::TryParse(
+            $ip,
+            [ref]$parsedIP
+        )
+    }
+}
+
+foreach ($line in $invalidIPs) {
+    Write-Host "INVALID IP: $line" -ForegroundColor Red
+}
+
+Write-Host ""
+Write-Host "=== System Errors ===" -ForegroundColor Cyan
+
+$errors = $lines | Where-Object {
+    $_ -match '\bERROR\b'
+}
+
+foreach ($errorLine in $errors) {
+    Write-Host $errorLine -ForegroundColor Yellow
+}

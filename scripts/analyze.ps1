@@ -109,8 +109,6 @@ $report = foreach ($item in $grouped) {
 $report | Export-Csv -Path $reportFile 
 
 Write-Log "INFO" "Security report created: $reportFile"
-Write-Log "INFO" "Analysis completed"
-Write-Host ""
 Write-Host "=== Invalid IP Addresses ===" -ForegroundColor Cyan
 
 $invalidIPs = $lines | Where-Object {
@@ -130,11 +128,209 @@ foreach ($line in $invalidIPs) {
 
 Write-Host ""
 Write-Host "=== System Errors ===" -ForegroundColor Cyan
+# Advanced Detection Rules
+
+Write-Host ""
+Write-Host "=== Advanced Detection Rules ===" -ForegroundColor Cyan
+
+$advancedAlerts = @()
+
+
+$validEvents = foreach ($line in $lines) {
+
+    if ($line -match '^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) \w+ (Login failed|Login successful) user=(\S+) ip=(\S+)$') {
+
+        # Save regex matches before running other regex checks
+        $timestamp = $matches[1]
+        $action = $matches[2]
+        $user = $matches[3]
+        $ip = $matches[4]
+
+        $eventTime = [datetime]::MinValue
+
+        $validTime = [datetime]::TryParse(
+            $timestamp,
+            [ref]$eventTime
+        )
+
+        $parsedIP = $null
+
+        $validIP = [System.Net.IPAddress]::TryParse(
+            $ip,
+            [ref]$parsedIP
+        )
+
+        $validUser = $user -match '^[a-zA-Z0-9_.-]+$'
+
+        if ($validTime -and $validUser -and $validIP) {
+
+            [PSCustomObject]@{
+                Time   = $eventTime
+                Action = $action
+                User   = $user
+                IP     = $ip
+            }
+        }
+    }
+}
+
+
+# Rule 1: Possible Account Compromise
+Write-Host "Valid events: $(@($validEvents).Count)"
+$validEvents | Format-Table Time, Action, User, IP
+
+$failedEvents = $validEvents | Where-Object {
+    $_.Action -eq "Login failed"
+}
+
+$successfulEvents = $validEvents | Where-Object {
+    $_.Action -eq "Login successful"
+}
+
+foreach ($success in $successfulEvents) {
+
+    $previousFailures = @($failedEvents | Where-Object {
+        $_.IP -eq $success.IP -and
+        $_.User -eq $success.User -and
+        $_.Time -ge $success.Time.AddMinutes(-10) -and
+        $_.Time -lt $success.Time
+    })
+
+    if ($previousFailures.Count -ge 3) {
+
+        $alert = [PSCustomObject]@{
+            RuleName = "POSSIBLE_ACCOUNT_COMPROMISE"
+            Severity = "WARNING"
+            IPAddress = $success.IP
+            Username = $success.User
+            FirstSeen = ($previousFailures | Sort-Object Time | Select-Object -First 1).Time
+            LastSeen = $success.Time
+            Evidence = "$($previousFailures.Count) failed attempts followed by successful login"
+        }
+
+        $advancedAlerts += $alert
+
+        Write-Host "WARNING: POSSIBLE_ACCOUNT_COMPROMISE - $($success.User) - $($success.IP)" -ForegroundColor Red
+    }
+}
+
+# Rule 2: Possible Password Spray
+
+$uniqueIPs = $failedEvents | Select-Object -ExpandProperty IP -Unique
+
+foreach ($ip in $uniqueIPs) {
+
+    $ipEvents = @($failedEvents | Where-Object {
+        $_.IP -eq $ip
+    } | Sort-Object Time)
+
+    for ($i = 0; $i -lt $ipEvents.Count; $i++) {
+
+        $windowEvents = @($ipEvents | Where-Object {
+            $_.Time -ge $ipEvents[$i].Time -and
+            $_.Time -le $ipEvents[$i].Time.AddMinutes(10)
+        })
+
+        $uniqueUsers = @($windowEvents | Select-Object -ExpandProperty User -Unique)
+
+        if ($uniqueUsers.Count -ge 3) {
+
+            $alert = [PSCustomObject]@{
+                RuleName = "POSSIBLE_PASSWORD_SPRAY"
+                Severity = "WARNING"
+                IPAddress = $ip
+                Username = ($uniqueUsers -join ";")
+                FirstSeen = $windowEvents[0].Time
+                LastSeen = $windowEvents[-1].Time
+                Evidence = "$($uniqueUsers.Count) different accounts targeted"
+            }
+
+            $advancedAlerts += $alert
+            Write-Host "WARNING: POSSIBLE_PASSWORD_SPRAY - $ip" -ForegroundColor Red
+
+            break
+        }
+    }
+}
+# Rule 3: Invalid Log Entries
+
+foreach ($line in $lines) {
+
+    if ($line -match 'Login (failed|successful)') {
+
+        $isInvalid = $false
+        $reason = ""
+
+        if ($line -notmatch '^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) \w+ Login (?:failed|successful) user=(\S+) ip=(\S+)$') {
+
+            $isInvalid = $true
+            $reason = "Invalid log format"
+
+        }
+        else {
+
+            $timestamp = [datetime]::MinValue
+            $validTime = [datetime]::TryParse(
+                $matches[1],
+                [ref]$timestamp
+            )
+
+            $user = $matches[2]
+            $ip = $matches[3]
+
+            $parsedIP = $null
+            $validIP = [System.Net.IPAddress]::TryParse(
+                $ip,
+                [ref]$parsedIP
+            )
+
+            if (-not $validTime) {
+                $isInvalid = $true
+                $reason = "Invalid timestamp"
+            }
+            elseif ($user -notmatch '^[a-zA-Z0-9_.-]+$') {
+                $isInvalid = $true
+                $reason = "Invalid username"
+            }
+            elseif (-not $validIP) {
+                $isInvalid = $true
+                $reason = "Invalid IP address"
+            }
+        }
+
+        if ($isInvalid) {
+
+            $advancedAlerts += [PSCustomObject]@{
+                RuleName = "INVALID_LOG_ENTRY"
+                Severity = "WARNING"
+                IPAddress = $ip
+                Username = $user
+                FirstSeen = $timestamp
+                LastSeen = $timestamp
+                Evidence = $reason
+            }
+
+            Write-Host "INVALID_LOG_ENTRY: $reason" -ForegroundColor Red
+        }
+    }
+}
+# Export advanced alerts
+
+$advancedAlertsFile = Join-Path $outputDir "advanced_alerts.csv"
+
+$advancedAlerts | Export-Csv -Path $advancedAlertsFile 
+
+Write-Log "INFO" "Advanced alerts exported: $advancedAlertsFile"
+
+Write-Host "Advanced alerts exported successfully." -ForegroundColor Green
 
 $errors = $lines | Where-Object {
     $_ -match '\bERROR\b'
 }
 
 foreach ($errorLine in $errors) {
-    Write-Host $errorLine -ForegroundColor Yellow
+    Write-Host $errorLine -ForegroundColor Green Yellow
 }
+Write-Log "INFO" "Analysis completed"
+Write-Host ""
+
